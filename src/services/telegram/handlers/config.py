@@ -1,8 +1,13 @@
 import asyncio
 import re
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+from hmac import compare_digest
+from secrets import token_hex
 from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ChatType
 from telegram.ext import ContextTypes
 
 from src.services.telegram.keyboards import build_config_keyboard, build_main_menu_keyboard, build_confirmation_keyboard
@@ -21,7 +26,7 @@ from src.config.settings import get_settings
 from src.core.analytics import log_event
 from src.core.exceptions import ExternalTimeoutError, SheetAccessError, SheetWriteError
 from src.core.logging import get_logger
-from src.models.session import ConversationState, SessionData
+from src.models.session import ConversationState, SessionData, SheetLinkChallenge
 from src.models.user import UserProfile
 from zoneinfo import ZoneInfo
 from src.services.telegram.utils import (
@@ -42,6 +47,8 @@ _REMINDER_DISABLE_WORDS = {"off", "disable", "disabled", "выкл", "отклю
 _SMART_NUDGES_DEFAULT_TIMES = ["09:00", "14:00", "20:00"]
 _SMART_NUDGES_DEFAULT_ROLLOVER = "12:00"
 _MIN_BARE_SHEET_ID_LENGTH = 20
+_SHEET_LINK_TTL = timedelta(minutes=10)
+_SHEET_LINK_CONFIRM_WORDS = {"verify", "проверить"}
 logger = get_logger(__name__)
 
 
@@ -116,9 +123,13 @@ async def config_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not update.effective_user or not update.message:
         return
     log_event("command.config", user_id=update.effective_user.id)
-    session_repo, user_repo, _ = _get_repos(context)
+    session_repo = get_session_repo(context)
+    user_repo = get_user_repo(context)
     profile = await user_repo.get_by_telegram_id(update.effective_user.id) if user_repo else None
     lang = resolve_language(profile)
+    if not update.effective_chat or update.effective_chat.type != ChatType.PRIVATE:
+        await update.message.reply_text(_messages_for_lang(lang)["sheet_private_chat_required"])
+        return
     sheets_client = get_sheets_client(context)
     service_email = getattr(sheets_client, "service_email", None)
     is_ru = lang == "ru"
@@ -152,141 +163,133 @@ async def config_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if session_repo:
         session = await session_repo.get(update.effective_user.id) or SessionData(user_id=update.effective_user.id)
         session.state = ConversationState.CONFIG_AWAITING_SHEET_URL
+        session.pending_sheet_link = None
         await session_repo.save(session)
 
 
 async def handle_config_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
-    """Handle sheet URL/ID submission. Returns True if handled."""
-
+    """Accept a sheet link and verify a separate, short-lived editing challenge."""
     if not update.effective_user or not update.message:
         return False
-    lang = await _get_lang(update, context)
-    sheet_text = (update.message.text or "").strip()
-    if sheet_text.lower() in {"/cancel", "cancel", "отмена"}:
-        session_repo, *_ = _get_repos(context)
-        session = await session_repo.get(update.effective_user.id) if session_repo else None
-        if session:
-            session.state = ConversationState.IDLE
-            await session_repo.save(session)
-        await update.message.reply_text(
-            _messages_for_lang(lang)["config_cancelled"],
-            reply_markup=build_main_menu_keyboard(lang)
-        )
-        return True
-    session_repo, user_repo, sheets_client = _get_repos(context)
-    session = await session_repo.get(update.effective_user.id) if session_repo else None
-    # Only handle sheet URL when in the correct config state
+    user_id = update.effective_user.id
+    session_repo = get_session_repo(context)
+    if session_repo is None:
+        return False
+    session = await session_repo.get(user_id)
     if session is None or session.state != ConversationState.CONFIG_AWAITING_SHEET_URL:
         return False
-    if not looks_like_sheet_input(sheet_text):
-        await update.message.reply_text(_messages_for_lang(lang)["sheet_url_invalid"])
+    msg = update.message
+    lang = await _get_lang(update, context)
+    msgs = _messages_for_lang(lang)
+    if not update.effective_chat or update.effective_chat.type != ChatType.PRIVATE:
+        await msg.reply_text(msgs["sheet_private_chat_required"])
         return True
 
-    sheet_id = _extract_sheet_id(sheet_text)
-    has_extra_params = _has_extra_sheet_params(sheet_text)
-    cleaned_url = f"https://docs.google.com/spreadsheets/d/{sheet_id}"
+    sheet_text = (msg.text or "").strip()
+    if sheet_text.casefold() in {"/cancel", "cancel", "отмена"}:
+        session.reset()
+        await session_repo.save(session)
+        await msg.reply_text(msgs["config_cancelled"], reply_markup=build_main_menu_keyboard(lang))
+        return True
 
-    profile = await user_repo.get_by_telegram_id(update.effective_user.id) if user_repo else None
+    challenge = None
+    if sheet_text.casefold() in _SHEET_LINK_CONFIRM_WORDS:
+        challenge = session.pending_sheet_link
+        if challenge is None or challenge.expires_at <= datetime.now(timezone.utc):
+            session.pending_sheet_link = None
+            await session_repo.save(session)
+            await msg.reply_text(msgs["sheet_link_expired"])
+            return True
+        sheet_id = challenge.sheet_id
+        has_extra_params = challenge.has_extra_params
+    elif looks_like_sheet_input(sheet_text):
+        sheet_id = _extract_sheet_id(sheet_text)
+        has_extra_params = _has_extra_sheet_params(sheet_text)
+    else:
+        await msg.reply_text(msgs["sheet_url_invalid"])
+        return True
 
-    # SEC-1: the shared service account can write to every user's sheet, so a
-    # successful ensure_tabs() proves nothing about ownership. Refuse a sheet
-    # already bound to a different account, and check it *before* ensure_tabs so
-    # we never create tabs in a sheet the caller isn't allowed to claim.
-    if user_repo:
-        try:
-            existing_owner = await user_repo.find_by_sheet_id(sheet_id)
-        except Exception as exc:
-            # Fail closed: without a definitive answer we must not bind.
-            logger.warning(
-                "sheet_ownership_check_failed",
-                user_id=update.effective_user.id,
-                sheet_id_suffix=sheet_id[-6:],
-                error_type=type(exc).__name__,
-            )
-            await update.message.reply_text(_messages_for_lang(lang)["error_occurred"])
-            return True
-        if existing_owner is not None and existing_owner.telegram_user_id != update.effective_user.id:
-            logger.warning(
-                "sheet_claim_rejected",
-                user_id=update.effective_user.id,
-                owner_user_id=existing_owner.telegram_user_id,
-                sheet_id_suffix=sheet_id[-6:],
-            )
-            await update.message.reply_text(_messages_for_lang(lang)["sheet_already_claimed"])
-            return True
+    user_repo = get_user_repo(context)
+    sheets_client = get_sheets_client(context)
+    if user_repo is None or sheets_client is None:
+        await msg.reply_text(msgs["error_occurred"])
+        return True
 
-    if sheets_client:
-        progress_message = None
-        try:
-            if update.message:
-                progress_message = await update.message.reply_text(_messages_for_lang(lang)["processing"])
-            await asyncio.wait_for(
-                sheets_client.ensure_tabs(sheet_id),
-                timeout=_SHEETS_TIMEOUT,
+    try:
+        existing_owner = await user_repo.find_by_sheet_id(sheet_id)
+    except Exception as exc:
+        logger.warning("sheet_ownership_check_failed", error_type=type(exc).__name__)
+        await msg.reply_text(msgs["error_occurred"])
+        return True
+    if existing_owner is not None and existing_owner.telegram_user_id != user_id:
+        await msg.reply_text(msgs["sheet_already_claimed"])
+        return True
+
+    if challenge is None and existing_owner is None:
+        code = f"habits-{token_hex(24)}"
+        session.pending_sheet_link = SheetLinkChallenge(
+            sheet_id=sheet_id,
+            code_digest=sha256(code.encode()).hexdigest(),
+            expires_at=datetime.now(timezone.utc) + _SHEET_LINK_TTL,
+            has_extra_params=has_extra_params,
+        )
+        await session_repo.save(session)
+        await msg.reply_text(msgs["sheet_link_challenge"].format(code=code))
+        return True
+
+    progress_message = await msg.reply_text(msgs["processing"])
+    try:
+        if challenge is not None:
+            code = await asyncio.wait_for(
+                sheets_client.read_link_challenge(sheet_id), timeout=_SHEETS_TIMEOUT
             )
-        except SheetAccessError as exc:  # pragma: no cover - external dependency
-            logger.warning(
-                "sheet_config_validation_failed",
-                user_id=update.effective_user.id,
-                sheet_id_suffix=sheet_id[-6:],
-                error_type=type(exc).__name__,
-            )
-            await safe_delete_message(progress_message)
-            await update.message.reply_text(_messages_for_lang(lang)["sheet_permission_error"])
-            return True
-        except asyncio.TimeoutError as exc:  # pragma: no cover - external dependency
-            logger.warning(
-                "sheet_config_validation_timeout",
-                user_id=update.effective_user.id,
-                sheet_id_suffix=sheet_id[-6:],
-                error_type=type(exc).__name__,
-            )
-            await safe_delete_message(progress_message)
-            await update.message.reply_text(_messages_for_lang(lang)["external_timeout_error"])
-            return True
-        except ExternalTimeoutError as exc:  # pragma: no cover - external dependency
-            logger.warning(
-                "sheet_config_validation_timeout",
-                user_id=update.effective_user.id,
-                sheet_id_suffix=sheet_id[-6:],
-                error_type=type(exc).__name__,
-            )
-            await safe_delete_message(progress_message)
-            await update.message.reply_text(_messages_for_lang(lang)["external_timeout_error"])
-            return True
-        except SheetWriteError as exc:  # pragma: no cover - external dependency
-            logger.warning(
-                "sheet_config_validation_failed",
-                user_id=update.effective_user.id,
-                sheet_id_suffix=sheet_id[-6:],
-                error_type=type(exc).__name__,
-            )
-            await safe_delete_message(progress_message)
-            await update.message.reply_text(_messages_for_lang(lang)["sheet_write_error"])
-            return True
+            if challenge.expires_at <= datetime.now(timezone.utc):
+                session.pending_sheet_link = None
+                await session_repo.save(session)
+                await msg.reply_text(msgs["sheet_link_expired"])
+                return True
+            if not compare_digest(sha256(code.encode()).hexdigest(), challenge.code_digest):
+                await msg.reply_text(msgs["sheet_link_proof_missing"])
+                return True
+        await asyncio.wait_for(sheets_client.ensure_tabs(sheet_id), timeout=_SHEETS_TIMEOUT)
+    except SheetAccessError:
+        await msg.reply_text(msgs["sheet_permission_error"])
+        return True
+    except (asyncio.TimeoutError, ExternalTimeoutError):
+        await msg.reply_text(msgs["external_timeout_error"])
+        return True
+    except SheetWriteError:
+        await msg.reply_text(msgs["sheet_write_error"])
+        return True
+    finally:
         await safe_delete_message(progress_message)
 
-    if user_repo:
-        if profile is None:
-            profile = UserProfile(
-                telegram_user_id=update.effective_user.id,
-                telegram_username=update.effective_user.username,
-                habit_schema=DEFAULT_HABIT_SCHEMA.model_copy(deep=True),
-            )
-        profile.sheet_id = sheet_id
-        profile.sheet_url = cleaned_url
-        profile.sheets_validated = bool(sheets_client)
-        await user_repo.update(profile)
+    cleaned_url = f"https://docs.google.com/spreadsheets/d/{sheet_id}"
+    profile = existing_owner or await user_repo.get_by_telegram_id(user_id) or UserProfile(
+        telegram_user_id=user_id,
+        telegram_username=update.effective_user.username,
+        habit_schema=DEFAULT_HABIT_SCHEMA.model_copy(deep=True),
+    )
+    binding = profile.model_copy(
+        update={"sheet_id": sheet_id, "sheet_url": cleaned_url, "sheets_validated": True}
+    )
+    try:
+        bound = await user_repo.bind_sheet(binding)
+    except Exception as exc:
+        logger.warning("sheet_binding_failed", error_type=type(exc).__name__)
+        await msg.reply_text(msgs["error_occurred"])
+        return True
+    if not bound:
+        await msg.reply_text(msgs["sheet_already_claimed"])
+        return True
 
-    if session:
-        session.state = ConversationState.IDLE
-        if session_repo:
-            await session_repo.save(session)
-
-    msg = _messages_for_lang(lang)["sheet_saved"]
+    session.pending_sheet_link = None
+    session.state = ConversationState.IDLE
+    await session_repo.save(session)
+    reply = msgs["sheet_saved"]
     if has_extra_params:
-        msg += "\n" + _messages_for_lang(lang)["sheet_base_url_notice"].format(url=cleaned_url)
-    await update.message.reply_text(msg)
+        reply += "\n" + msgs["sheet_base_url_notice"].format(url=cleaned_url)
+    await msg.reply_text(reply)
     return True
 
 

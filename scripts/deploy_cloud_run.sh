@@ -18,7 +18,7 @@ set -euo pipefail
 #   TELEGRAM_SET_WEBHOOK_URL      - optional custom webhook base URL for setWebhook.
 #                                   Defaults to the just-deployed Cloud Run service URL.
 #   STARTUP_CPU_BOOST             - enable startup CPU boost (default: false)
-#   USE_SECRET_MANAGER            - load sensitive keys from Secret Manager instead of env vars (default: true)
+#   USE_SECRET_MANAGER            - must be true for Cloud Run (default: true)
 #                                   Secrets must exist in Secret Manager using the exact env var name as the secret id.
 #                                   Example: gcloud secrets create TELEGRAM_BOT_TOKEN --data-file=<(echo -n "value")
 #   SERVICE_ACCOUNT               - service account email to run the Cloud Run service as (enables Workload Identity).
@@ -70,6 +70,10 @@ CLEANUP_AFTER_DEPLOY="${CLEANUP_AFTER_DEPLOY:-false}"
 SET_TELEGRAM_WEBHOOK="${SET_TELEGRAM_WEBHOOK:-false}"
 STARTUP_CPU_BOOST="${STARTUP_CPU_BOOST:-false}"
 USE_SECRET_MANAGER="${USE_SECRET_MANAGER:-true}"
+if [[ "${USE_SECRET_MANAGER}" != "true" ]]; then
+  echo "Cloud Run deployments require Secret Manager for sensitive settings." >&2
+  exit 1
+fi
 SERVICE_ACCOUNT="${SERVICE_ACCOUNT:-tg-habits-bot@${PROJECT_ID}.iam.gserviceaccount.com}"
 
 # Non-sensitive config — always passed as plain env vars.
@@ -117,8 +121,7 @@ CONFIG_APP_ENV_KEYS=(
   TRANSCRIPTION_TASK_MAX_ATTEMPTS
 )
 
-# Sensitive keys — loaded from Secret Manager when USE_SECRET_MANAGER=true,
-# otherwise passed as plain env vars (legacy / local testing only).
+# Sensitive keys are loaded from Secret Manager.
 # Secret Manager secret ids must match these names exactly.
 # Create them once with:
 #   printf '%s' "$VALUE" | gcloud secrets create KEY_NAME --data-file=- --project="${PROJECT_ID}"
@@ -226,25 +229,14 @@ for key in "${CONFIG_APP_ENV_KEYS[@]}"; do
 done
 
 SECRET_ARGS=()
-if [[ "${USE_SECRET_MANAGER}" == "true" ]]; then
-  for key in "${SENSITIVE_APP_ENV_KEYS[@]}"; do
-    val="${!key-}"
-    if gcloud secrets describe "${key}" --project "${PROJECT_ID}" >/dev/null 2>&1; then
-      SECRET_ARGS+=("${key}=${key}:latest")
-    elif [[ -n "${val}" ]]; then
-      echo "Secret Manager secret ${key} does not exist; skipping deploy secret binding."
-    fi
-  done
-else
-  echo "WARNING: USE_SECRET_MANAGER is false — sensitive keys passed as plain env vars." >&2
-  echo "         Set USE_SECRET_MANAGER=true once secrets exist in Secret Manager." >&2
-  for key in "${SENSITIVE_APP_ENV_KEYS[@]}"; do
-    val="${!key-}"
-    if [[ -n "${val}" ]]; then
-      ENV_ARGS+=("${key}=${val}")
-    fi
-  done
-fi
+for key in "${SENSITIVE_APP_ENV_KEYS[@]}"; do
+  if gcloud secrets describe "${key}" --project "${PROJECT_ID}" >/dev/null 2>&1; then
+    SECRET_ARGS+=("${key}=${key}:latest")
+  elif [[ -n "${!key-}" ]]; then
+    echo "Secret Manager binding for ${key} is unavailable. Aborting deployment." >&2
+    exit 1
+  fi
+done
 
 if [[ ${#ENV_ARGS[@]} -gt 0 ]]; then
   DEPLOY_ENV_ARGS+=(--set-env-vars "$(IFS=,; echo "${ENV_ARGS[*]}")")

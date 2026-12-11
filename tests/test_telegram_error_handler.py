@@ -11,19 +11,21 @@ from src.services.telegram import bot as bot_module
 
 
 @pytest.mark.asyncio
-async def test_global_error_handler_sends_visible_feedback():
+async def test_global_error_handler_sends_visible_feedback_without_logging_private_content(caplog):
     message = SimpleNamespace(reply_text=AsyncMock())
     update = MagicMock(spec=Update)
     update.effective_message = message
     update.effective_user = SimpleNamespace(id=1)
     context = SimpleNamespace(
-        error=RuntimeError("unexpected"),
+        error=RuntimeError("private diary note"),
         application=SimpleNamespace(bot_data={}),
     )
 
     await bot_module.handle_telegram_error(update, context)
 
     message.reply_text.assert_awaited_once_with(MESSAGES_EN["error_occurred"])
+    assert "RuntimeError" in caplog.text
+    assert "private diary note" not in caplog.text
 
 
 @pytest.mark.asyncio

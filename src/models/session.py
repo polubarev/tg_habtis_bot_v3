@@ -39,6 +39,13 @@ class ConversationState(str, Enum):
     TRANSCRIPTION_COLLECTING = "transcription_collecting"
 
 
+class SheetLinkChallenge(BaseModel):
+    sheet_id: str
+    code_digest: str
+    expires_at: datetime
+    has_extra_params: bool = False
+
+
 class SessionData(BaseModel):
     """Conversation session data stored in Firestore."""
 
@@ -49,6 +56,7 @@ class SessionData(BaseModel):
     current_question_index: Optional[int] = None
     reflection_answers: dict[str, str] = Field(default_factory=dict)
     temp_data: dict[str, Any] = Field(default_factory=dict)
+    pending_sheet_link: SheetLinkChallenge | None = None
     last_activity: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     expires_at: Optional[datetime] = None
 
@@ -82,3 +90,4 @@ class SessionData(BaseModel):
         self.current_question_index = None
         self.reflection_answers = {}
         self.temp_data = {}
+        self.pending_sheet_link = None

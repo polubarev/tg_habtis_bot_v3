@@ -207,6 +207,20 @@ class SheetsClient(ISheetsClient):
     async def ensure_tabs(self, sheet_id: str) -> None:
         await asyncio.to_thread(self._ensure_tabs_sync, sheet_id)
 
+    async def read_link_challenge(self, sheet_id: str) -> str:
+        return await asyncio.to_thread(self._read_link_challenge_sync, sheet_id)
+
+    def _read_link_challenge_sync(self, sheet_id: str) -> str:
+        try:
+            worksheet = self._open(sheet_id).worksheet("Bot Verification")
+            values = worksheet.get("A1", value_render_option=ValueRenderOption.formula)
+            return self._safe_cell_value(values).strip()
+        except gspread.exceptions.WorksheetNotFound:
+            return ""
+        except Exception as exc:
+            self._raise_mapped_error(exc)
+            raise
+
     def _prepare_habit_header_and_row(
         self,
         header: list[str],

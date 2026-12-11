@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from traceback import extract_tb
 from typing import Any
 
 from telegram import Update
@@ -91,9 +92,10 @@ async def handle_telegram_error(
 
     error = context.error
     if error is not None:
+        frames = extract_tb(error.__traceback__)
+        location = f"{frames[-1].name}:{frames[-1].lineno}" if frames else "unknown location"
         logger.error(
-            "Unhandled exception while processing Telegram update",
-            exc_info=(type(error), error, error.__traceback__),
+            "Unhandled Telegram update error (%s at %s)", type(error).__name__, location
         )
     else:
         logger.error("Unknown error while processing Telegram update")
@@ -108,14 +110,14 @@ async def handle_telegram_error(
             timeout=2,
         )
         lang = resolve_language(profile)
-    except Exception:
-        logger.debug("Failed to resolve language in Telegram error handler", exc_info=True)
+    except Exception as exc:
+        logger.debug("Failed to resolve language in Telegram error handler (%s)", type(exc).__name__)
 
     messages = MESSAGES_RU if lang == "ru" else MESSAGES_EN
     try:
         await update.effective_message.reply_text(messages["error_occurred"])
-    except Exception:
-        logger.exception("Failed to send Telegram error feedback")
+    except Exception as exc:
+        logger.warning("Failed to send Telegram error feedback (%s)", type(exc).__name__)
 
 
 class TelegramBotService:

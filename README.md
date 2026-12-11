@@ -150,7 +150,10 @@ For Google Sheets writes in production, share each target spreadsheet with the r
 1) Create a Service Account in your GCP project, generate a JSON key, and **do not commit it**. Store it outside the repo or under `src/secrets/` (ignored by git).
 2) Set `google_credentials_path` in `.env` to the JSON location, e.g. `google_credentials_path=~/.config/habits-bot/service_account.json` or `google_credentials_path=src/secrets/sa.json`.
 3) Share your target Google Sheet with the service account email (from the JSON) with **Editor** access.
-4) In Telegram, run `/config` and paste the Sheet link/ID. If sharing is missing, the bot will prompt you to grant access.
+4) Send the Sheet link or ID to the bot in a private Telegram chat using `/config`.
+5) For a new link, put the temporary code in cell A1 of a tab named `Bot Verification`
+   and send `Verify` in the chat. The code expires in 10 minutes and you can clear
+   the cell after linking. A verified link stays reserved for the same Telegram account after reset.
 
 ## Persistence (Firestore)
 - Session/user state can persist across restarts if Firestore is available. Set `gcp_project_id` in `.env` and `google_credentials_path` to a service account with Firestore access. If Firestore API is disabled or unreachable, the bot automatically falls back to in-memory stores (state resets on restarts).

@@ -3,6 +3,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from gspread.exceptions import WorksheetNotFound
+from gspread.utils import ValueRenderOption
 
 from src.core.exceptions import SheetAccessError
 from src.models.entry import DreamEntry, HabitEntry, ReflectionEntry, ThoughtEntry
@@ -61,6 +63,22 @@ def _client_with_fake_spreadsheet():
     spreadsheet = FakeSpreadsheet()
     client._open = lambda _sheet_id: spreadsheet
     return client, spreadsheet
+
+
+@pytest.mark.asyncio
+async def test_sheet_link_proof_reads_only_the_literal_verification_cell():
+    client, spreadsheet = _client_with_fake_spreadsheet()
+    cell = Mock()
+    cell.get.return_value = [["habits-test-code"]]
+    spreadsheet.worksheet = Mock(return_value=cell)
+
+    assert await client.read_link_challenge("sheet") == "habits-test-code"
+    spreadsheet.worksheet.assert_called_once_with("Bot Verification")
+    cell.get.assert_called_once_with("A1", value_render_option=ValueRenderOption.formula)
+    cell.update.assert_not_called()
+
+    spreadsheet.worksheet.side_effect = WorksheetNotFound("Bot Verification")
+    assert await client.read_link_challenge("sheet") == ""
 
 
 def test_habit_entries_are_written_raw_to_prevent_formula_execution():

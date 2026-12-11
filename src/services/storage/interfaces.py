@@ -22,6 +22,11 @@ class IUserRepository(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    async def bind_sheet(self, user: UserProfile) -> bool:
+        """Commit a verified binding, returning False when another account owns the sheet."""
+        raise NotImplementedError
+
+    @abstractmethod
     async def list_all(self) -> list[UserProfile]:
         raise NotImplementedError
 
@@ -63,6 +68,11 @@ class HabitRowLookup:
 
 class ISheetsClient(ABC):
     """Interface for working with Google Sheets."""
+
+    @abstractmethod
+    async def read_link_challenge(self, sheet_id: str) -> str:
+        """Read only the dedicated linking cell, returning empty when it is absent."""
+        raise NotImplementedError
 
     @abstractmethod
     async def append_habit_entry(self, sheet_id: str, field_order: list[str], entry: HabitEntry) -> None:

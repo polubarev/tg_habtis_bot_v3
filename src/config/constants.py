@@ -296,7 +296,18 @@ MESSAGES_RU = {
     "sheet_url_invalid": "Это не похоже на ссылку или ID таблицы.",
     "sheet_already_claimed": (
         "⚠ Эта таблица уже подключена к другому аккаунту.\n"
-        "Если это твоя таблица, отключи её в том аккаунте или создай новую."
+        "Используй прежний Telegram-аккаунт, свяжись с администратором или создай новую."
+    ),
+    "sheet_private_chat_required": "Подключить таблицу можно только в личном чате с ботом.",
+    "sheet_link_challenge": (
+        "В этой таблице создай вкладку «Bot Verification» и вставь в A1 код:\n\n"
+        "{code}\n\nОтправь «Проверить» здесь в течение 10 минут. "
+        "После подключения код можно удалить из ячейки."
+    ),
+    "sheet_link_expired": "Код истёк. Отправь ссылку на таблицу ещё раз.",
+    "sheet_link_proof_missing": (
+        "Код не совпал. Проверь ячейку A1 на вкладке «Bot Verification» "
+        "в той же таблице и отправь «Проверить» ещё раз."
     ),
     "sheet_base_url_notice": "Использую базовую ссылку: {url}",
     "config_cancelled": "Настройка отменена.",
@@ -769,7 +780,18 @@ MESSAGES_EN = {
     "sheet_url_invalid": "That doesn’t look like a Sheet link or ID.",
     "sheet_already_claimed": (
         "⚠ This sheet is already connected to another account.\n"
-        "If it's yours, disconnect it there first or create a new sheet."
+        "Use the original Telegram account, contact the administrator, or create a new sheet."
+    ),
+    "sheet_private_chat_required": "You can link a spreadsheet only in a private chat with the bot.",
+    "sheet_link_challenge": (
+        "Create a tab called Bot Verification in this spreadsheet and paste this code into A1:\n\n"
+        "{code}\n\nSend “Verify” here within 10 minutes. "
+        "You can clear the cell after linking."
+    ),
+    "sheet_link_expired": "The code expired. Send the spreadsheet link again.",
+    "sheet_link_proof_missing": (
+        "The code did not match. Check A1 on the Bot Verification tab "
+        "in the same spreadsheet, then send “Verify” again."
     ),
     "sheet_base_url_notice": "Using base link: {url}",
     "config_cancelled": "Setup cancelled.",

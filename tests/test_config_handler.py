@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -5,8 +7,9 @@ import pytest
 
 from src.config.constants import MESSAGES_EN
 from src.core.exceptions import SheetAccessError
-from src.models.session import ConversationState, SessionData
+from src.models.session import ConversationState, SessionData, SheetLinkChallenge
 from src.models.user import UserProfile
+from src.services.storage.firestore.user_repo import UserRepository
 from src.services.telegram.handlers import config as config_module
 from src.services.telegram.handlers.config import handle_config_text, handle_reset_confirm
 
@@ -63,6 +66,10 @@ class FakeUserRepo:
         self.profile = profile
         self.updated.append(profile.model_copy(deep=True))
 
+    async def bind_sheet(self, profile: UserProfile) -> bool:
+        await self.update(profile)
+        return True
+
     async def delete(self, user_id: int) -> bool:
         self.deleted.append(user_id)
         self.profile = None
@@ -80,7 +87,11 @@ async def test_handle_config_text_invalid_sheet_reply():
     session_repo = FakeSessionRepo(session)
     context = SimpleNamespace(application=SimpleNamespace(bot_data={"deps": FakeDeps(session_repo)}))
     message = SimpleNamespace(text="not a sheet", reply_text=AsyncMock())
-    update = SimpleNamespace(effective_user=SimpleNamespace(id=123, username="user"), message=message)
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=123, username="user"),
+        effective_chat=SimpleNamespace(type="private"),
+        message=message,
+    )
 
     handled = await handle_config_text(update, context)
 
@@ -97,12 +108,13 @@ async def test_handle_config_text_does_not_persist_sheet_before_validation_succe
         UserProfile(
             telegram_user_id=123,
             telegram_username="user",
-            sheet_id="old-sheet-id",
-            sheet_url="https://docs.google.com/spreadsheets/d/old-sheet-id",
+            sheet_id=VICTIM_SHEET_ID,
+            sheet_url=f"https://docs.google.com/spreadsheets/d/{VICTIM_SHEET_ID}",
             sheets_validated=True,
             language="en",
         )
     )
+    user_repo.sheet_owners[VICTIM_SHEET_ID] = user_repo.profile
     context = SimpleNamespace(
         application=SimpleNamespace(
             bot_data={"deps": FakeDeps(session_repo, user_repo, FailingSheetsClient())}
@@ -112,13 +124,17 @@ async def test_handle_config_text_does_not_persist_sheet_before_validation_succe
         text="https://docs.google.com/spreadsheets/d/1AbCDefGh1234567890xYz987654321/edit",
         reply_text=AsyncMock(),
     )
-    update = SimpleNamespace(effective_user=SimpleNamespace(id=123, username="user"), message=message)
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=123, username="user"),
+        effective_chat=SimpleNamespace(type="private"),
+        message=message,
+    )
 
     handled = await handle_config_text(update, context)
 
     assert handled is True
     assert user_repo.profile is not None
-    assert user_repo.profile.sheet_id == "old-sheet-id"
+    assert user_repo.profile.sheet_id == VICTIM_SHEET_ID
     assert user_repo.profile.sheets_validated is True
     assert user_repo.updated == []
     message.reply_text.assert_any_await(MESSAGES_EN["sheet_permission_error"])
@@ -127,6 +143,7 @@ async def test_handle_config_text_does_not_persist_sheet_before_validation_succe
 class RecordingSheetsClient:
     def __init__(self) -> None:
         self.ensure_tabs_calls: list[str] = []
+        self.read_link_challenge = AsyncMock(return_value="")
 
     async def ensure_tabs(self, sheet_id: str) -> None:
         self.ensure_tabs_calls.append(sheet_id)
@@ -151,6 +168,7 @@ def _config_update(user_id: int, sheet_id: str):
     )
     update = SimpleNamespace(
         effective_user=SimpleNamespace(id=user_id, username="attacker"),
+        effective_chat=SimpleNamespace(type="private"),
         message=message,
     )
     return update, message
@@ -208,13 +226,11 @@ async def test_config_allows_rebinding_your_own_sheet():
 
 
 @pytest.mark.asyncio
-async def test_config_binds_unclaimed_sheet():
-    """An unclaimed sheet still binds normally."""
-
+async def test_config_binds_unclaimed_sheet_only_after_edit_proof(monkeypatch):
     profile = UserProfile(telegram_user_id=444, language="en")
     session = SessionData(user_id=444, state=ConversationState.CONFIG_AWAITING_SHEET_URL)
     session_repo = FakeSessionRepo(session)
-    user_repo = FakeUserRepo(profile, sheet_owners={})
+    user_repo = FakeUserRepo(profile)
     sheets_client = RecordingSheetsClient()
     context = SimpleNamespace(
         application=SimpleNamespace(
@@ -222,12 +238,95 @@ async def test_config_binds_unclaimed_sheet():
         )
     )
     update, message = _config_update(444, VICTIM_SHEET_ID)
+    monkeypatch.setattr(config_module, "token_hex", lambda size: "a" * (size * 2))
+    code = f"habits-{'a' * 48}"
 
-    handled = await handle_config_text(update, context)
+    assert await handle_config_text(update, context)
+    prompt = MESSAGES_EN["sheet_link_challenge"].format(code=code)
+    message.reply_text.assert_awaited_once_with(prompt)
+    assert user_repo.profile.sheet_id is None
+    assert user_repo.updated == []
+    assert sheets_client.ensure_tabs_calls == []
+    sheets_client.read_link_challenge.assert_not_awaited()
+    assert session.pending_sheet_link is not None
+    assert session.pending_sheet_link.code_digest == sha256(code.encode()).hexdigest()
 
-    assert handled is True
+    message.text = "Verify"
+    assert await handle_config_text(update, context)
+    message.reply_text.assert_any_await(MESSAGES_EN["sheet_link_proof_missing"])
+    assert user_repo.updated == []
+    assert sheets_client.ensure_tabs_calls == []
+
+    sheets_client.read_link_challenge.return_value = code
+    assert await handle_config_text(update, context)
     _assert_replied_saved(message)
     assert user_repo.profile.sheet_id == VICTIM_SHEET_ID
+    assert sheets_client.ensure_tabs_calls == [VICTIM_SHEET_ID]
+    assert session.pending_sheet_link is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expired", [False, True])
+async def test_sheet_proof_rejected_in_group_or_after_expiry(expired):
+    session = SessionData(
+        user_id=444,
+        state=ConversationState.CONFIG_AWAITING_SHEET_URL,
+        pending_sheet_link=SheetLinkChallenge(
+            sheet_id=VICTIM_SHEET_ID,
+            code_digest=sha256(b"test-proof").hexdigest(),
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=-10 if expired else 10),
+        ),
+    )
+    user_repo = FakeUserRepo(UserProfile(telegram_user_id=444))
+    sheets_client = RecordingSheetsClient()
+    context = SimpleNamespace(
+        application=SimpleNamespace(
+            bot_data={"deps": FakeDeps(FakeSessionRepo(session), user_repo, sheets_client)}
+        )
+    )
+    update, message = _config_update(444, VICTIM_SHEET_ID)
+    update.effective_chat.type = "private" if expired else "group"
+    message.text = "Verify"
+
+    assert await handle_config_text(update, context)
+    error = "sheet_link_expired" if expired else "sheet_private_chat_required"
+    message.reply_text.assert_awaited_once_with(MESSAGES_EN[error])
+    assert user_repo.updated == []
+    assert sheets_client.ensure_tabs_calls == []
+    sheets_client.read_link_challenge.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_verified_sheet_binding_survives_stale_profile_update_and_reset():
+    repo = UserRepository()
+    stale = UserProfile(telegram_user_id=444, language="en")
+    await repo.create(stale)
+    binding = stale.model_copy(update={"sheet_id": VICTIM_SHEET_ID, "sheets_validated": True})
+    other = UserProfile(telegram_user_id=555, sheet_id=VICTIM_SHEET_ID)
+    assert await repo.bind_sheet(binding)
+    assert not await repo.bind_sheet(other)
+
+    stale.language = "ru"
+    await repo.update(stale)
+    saved = await repo.get_by_telegram_id(444)
+    assert saved is not None
+    assert saved.language == "ru"
+    assert saved.sheet_id == VICTIM_SHEET_ID
+    assert saved.sheets_validated
+
+    await repo.delete(444)
+    assert not await repo.bind_sheet(other)
+    assert await repo.bind_sheet(binding)
+
+
+@pytest.mark.asyncio
+async def test_configured_unavailable_firestore_cannot_fall_back_for_linking():
+    repo = UserRepository(SimpleNamespace(is_ready=False))
+    profile = UserProfile(telegram_user_id=444, sheet_id=VICTIM_SHEET_ID)
+    with pytest.raises(RuntimeError, match="ownership storage is unavailable"):
+        await repo.find_by_sheet_id(VICTIM_SHEET_ID)
+    with pytest.raises(RuntimeError, match="ownership storage is unavailable"):
+        await repo.bind_sheet(profile)
 
 
 @pytest.mark.asyncio
