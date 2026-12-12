@@ -239,6 +239,17 @@ Open `🧰 Инструменты / 🧰 Tools` → `🎙 Расшифровка
 Telegram voice notes, audio files, videos, or video notes and processes them through a
 dedicated Cloud Tasks queue.
 
+Batch transcripts and file identifiers are cleared after delivery or the final failed
+delivery attempt. An interrupted batch expires after 24 hours without progress. New
+media, initial submission, the first processing claim and new successful transcripts
+refresh this window. Once it expires, start a new batch and resend the media.
+
+The worker clears expired content when it encounters the batch. Background deletion
+of abandoned documents requires a separate Firestore TTL policy on
+`transcription_batches.purge_at` (a Timestamp). Verify the deployed writer before
+enabling that policy. Keep `expires_at` for the shorter media collection window.
+Existing documents without `purge_at` are outside that policy until updated.
+
 Production configuration requires `TRANSCRIPTION_DISPATCH_SECRET` plus a Cloud Tasks queue
 named by `TRANSCRIPTION_QUEUE_NAME` (default: `transcriptions`). The deployment script prints
 the recommended `gcloud tasks queues create` command. The worker endpoint is

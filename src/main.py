@@ -29,6 +29,7 @@ from src.services.on_this_day import (
     format_on_this_day_message,
     should_autopush_skip_for_new_user,
 )
+from src.services.storage.firestore.transcription_batch_repo import TranscriptionBatchUnavailable
 from src.services.storage.sheets.client import SheetsClient
 from src.services.telegram.bot import TelegramBotService
 from src.services.telegram.utils import (
@@ -93,12 +94,17 @@ async def transcriptions_dispatch(
         return JSONResponse({"ok": False, "error": "invalid_payload"}, status_code=400)
     retry_header = request.headers.get("X-CloudTasks-TaskRetryCount", "0")
     retry_count = int(retry_header) if retry_header.isdigit() else 0
+    repo = bot_service.deps.transcription_batch_repo()
     transcriber = bot_service.deps.whisper_client()
     if transcriber is None:
+        try:
+            await repo.check_active(user_id, batch_id)
+        except TranscriptionBatchUnavailable as exc:
+            return JSONResponse({"ok": True, "result": exc.result})
         return JSONResponse({"ok": False, "error": "transcriber_unavailable"}, status_code=503)
     processor = TranscriptionBatchProcessor(
         bot_service.settings,
-        bot_service.deps.transcription_batch_repo(),
+        repo,
         transcriber,
         bot_service.deps.user_repo(),
     )

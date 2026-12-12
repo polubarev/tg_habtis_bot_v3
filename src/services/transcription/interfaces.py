@@ -40,6 +40,9 @@ class ITranscriptionBatchRepository(Protocol):
     async def get(self, user_id: int) -> "TranscriptionBatch | None":
         ...
 
+    async def check_active(self, user_id: int, batch_id: str) -> "TranscriptionBatch":
+        ...
+
     async def create_or_resume(
         self, user_id: int, chat_id: int, ttl_minutes: int
     ) -> "TranscriptionBatch":

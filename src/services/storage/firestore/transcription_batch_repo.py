@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
+from pydantic import TypeAdapter, ValidationError
+
 try:
     from google.cloud import firestore as firestore_module
 except Exception:  # pragma: no cover - optional dependency
@@ -12,6 +14,7 @@ except Exception:  # pragma: no cover - optional dependency
 
 from src.config.settings import get_settings
 from src.models.transcription_batch import (
+    TRANSCRIPTION_BATCH_RETENTION,
     TranscriptionBatch,
     TranscriptionBatchItem,
     TranscriptionBatchStatus,
@@ -24,6 +27,47 @@ from src.services.storage.firestore.client import FirestoreClient
 class BatchAppendResult:
     code: str
     batch: TranscriptionBatch
+
+
+class TranscriptionBatchUnavailable(ValueError):
+    def __init__(self, result: str):
+        super().__init__(result)
+        self.result = result
+
+
+_CREATION_TIME = TypeAdapter(datetime)
+
+
+def _read_batch(data: dict[str, Any]) -> TranscriptionBatch:
+    if data.get("purge_at") is None and data.get("created_at") is not None:
+        try:
+            _CREATION_TIME.validate_python(data["created_at"])
+        except ValidationError:
+            data = {**data, "created_at": None}
+    return TranscriptionBatch.model_validate(data)
+
+
+def _purge_content(batch: TranscriptionBatch) -> None:
+    for item in batch.items:
+        item.file_id = ""
+        item.file_unique_id = ""
+        item.transcript = None
+        item.mime_type = None
+
+
+def _expire(batch: TranscriptionBatch) -> None:
+    _purge_content(batch)
+    if batch.status in {
+        TranscriptionBatchStatus.COLLECTING,
+        TranscriptionBatchStatus.QUEUED,
+        TranscriptionBatchStatus.PROCESSING,
+    }:
+        batch.status = TranscriptionBatchStatus.CANCELLED
+
+
+def _record_progress(batch: TranscriptionBatch, now: datetime) -> None:
+    batch.updated_at = now
+    batch.purge_at = now + TRANSCRIPTION_BATCH_RETENTION
 
 
 class TranscriptionBatchRepository:
@@ -44,7 +88,7 @@ class TranscriptionBatchRepository:
                 self.client.collection(self.collection_name).document(str(user_id)).get
             )
             if snapshot.exists:
-                return TranscriptionBatch(**snapshot.to_dict())
+                return _read_batch(snapshot.to_dict())
             return None
         return self._store.get(user_id)
 
@@ -63,9 +107,14 @@ class TranscriptionBatchRepository:
                 @firestore_module.transactional
                 def apply(transaction):
                     snapshot = doc_ref.get(transaction=transaction)
-                    current = TranscriptionBatch(**snapshot.to_dict()) if snapshot.exists else None
+                    current = _read_batch(snapshot.to_dict()) if snapshot.exists else None
                     updated = mutation(current)
-                    transaction.set(doc_ref, updated.model_dump(mode="json"))
+                    data = updated.model_dump(mode="json", exclude={"purge_at"})
+                    if updated.cleanup_deadline is not None:
+                        data["purge_at"] = updated.cleanup_deadline
+                    if "created_at" not in updated.model_fields_set:
+                        data.pop("created_at", None)
+                    transaction.set(doc_ref, data)
                     return updated
 
                 return apply(transaction)
@@ -77,15 +126,51 @@ class TranscriptionBatchRepository:
             self._store[user_id] = updated
             return updated
 
+    async def _change(
+        self,
+        user_id: int,
+        batch_id: str,
+        mutation: Callable[[TranscriptionBatch], TranscriptionBatch],
+    ) -> TranscriptionBatch:
+        expired = False
+
+        def guarded(current: TranscriptionBatch | None) -> TranscriptionBatch:
+            nonlocal expired
+            if current is None or current.batch_id != batch_id:
+                raise TranscriptionBatchUnavailable("stale")
+            expired = current.is_cleanup_expired
+            if expired:
+                _expire(current)
+                return current
+            return mutation(current)
+
+        updated = await self._mutate(user_id, guarded)
+        if expired:
+            raise TranscriptionBatchUnavailable("expired")
+        return updated
+
+    async def check_active(self, user_id: int, batch_id: str) -> TranscriptionBatch:
+        batch = await self.get(user_id)
+        if batch is None or batch.batch_id != batch_id:
+            raise TranscriptionBatchUnavailable("stale")
+        if batch.is_cleanup_expired:
+            return await self._change(user_id, batch_id, lambda current: current)
+        return batch
+
     async def create_or_resume(
         self, user_id: int, chat_id: int, ttl_minutes: int
     ) -> TranscriptionBatch:
         def mutation(current: TranscriptionBatch | None) -> TranscriptionBatch:
-            if current and not current.is_collecting_expired and current.status in {
-                TranscriptionBatchStatus.COLLECTING,
-                TranscriptionBatchStatus.QUEUED,
-                TranscriptionBatchStatus.PROCESSING,
-            }:
+            if (
+                current
+                and not current.is_cleanup_expired
+                and not current.is_collecting_expired
+                and current.status in {
+                    TranscriptionBatchStatus.COLLECTING,
+                    TranscriptionBatchStatus.QUEUED,
+                    TranscriptionBatchStatus.PROCESSING,
+                }
+            ):
                 return current
             now = datetime.now(timezone.utc)
             return TranscriptionBatch(
@@ -94,6 +179,7 @@ class TranscriptionBatchRepository:
                 created_at=now,
                 updated_at=now,
                 expires_at=now + timedelta(minutes=ttl_minutes),
+                purge_at=now + TRANSCRIPTION_BATCH_RETENTION,
             )
 
         return await self._mutate(user_id, mutation)
@@ -110,10 +196,8 @@ class TranscriptionBatchRepository:
     ) -> BatchAppendResult:
         result_code = "accepted"
 
-        def mutation(current: TranscriptionBatch | None) -> TranscriptionBatch:
+        def mutation(current: TranscriptionBatch) -> TranscriptionBatch:
             nonlocal result_code
-            if current is None or current.batch_id != batch_id:
-                raise ValueError("batch_not_found")
             if current.status != TranscriptionBatchStatus.COLLECTING:
                 result_code = "not_collecting"
                 return current
@@ -129,22 +213,21 @@ class TranscriptionBatchRepository:
             if current.total_duration_seconds + item.duration_seconds > max_duration_seconds:
                 result_code = "duration_limit"
                 return current
+            result_code = "accepted"
             current.items.append(item)
             current.items.sort(key=lambda value: value.message_id)
             for index, current_item in enumerate(current.items, start=1):
                 current_item.index = index
             current.total_duration_seconds += item.duration_seconds
-            current.updated_at = datetime.now(timezone.utc)
+            _record_progress(current, datetime.now(timezone.utc))
             current.expires_at = current.updated_at + timedelta(minutes=ttl_minutes)
             return current
 
-        batch = await self._mutate(user_id, mutation)
+        batch = await self._change(user_id, batch_id, mutation)
         return BatchAppendResult(result_code, batch)
 
     async def clear(self, user_id: int, batch_id: str, ttl_minutes: int) -> TranscriptionBatch:
-        def mutation(current: TranscriptionBatch | None) -> TranscriptionBatch:
-            if current is None or current.batch_id != batch_id:
-                raise ValueError("batch_not_found")
+        def mutation(current: TranscriptionBatch) -> TranscriptionBatch:
             if current.status == TranscriptionBatchStatus.COLLECTING:
                 current.items = []
                 current.total_duration_seconds = 0
@@ -152,12 +235,10 @@ class TranscriptionBatchRepository:
                 current.expires_at = current.updated_at + timedelta(minutes=ttl_minutes)
             return current
 
-        return await self._mutate(user_id, mutation)
+        return await self._change(user_id, batch_id, mutation)
 
     async def cancel(self, user_id: int, batch_id: str) -> TranscriptionBatch:
-        def mutation(current: TranscriptionBatch | None) -> TranscriptionBatch:
-            if current is None or current.batch_id != batch_id:
-                raise ValueError("batch_not_found")
+        def mutation(current: TranscriptionBatch) -> TranscriptionBatch:
             if current.status == TranscriptionBatchStatus.COLLECTING:
                 current.status = TranscriptionBatchStatus.CANCELLED
                 current.items = []
@@ -165,46 +246,46 @@ class TranscriptionBatchRepository:
                 current.updated_at = datetime.now(timezone.utc)
             return current
 
-        return await self._mutate(user_id, mutation)
+        return await self._change(user_id, batch_id, mutation)
 
     async def queue(self, user_id: int, batch_id: str) -> TranscriptionBatch:
-        def mutation(current: TranscriptionBatch | None) -> TranscriptionBatch:
-            if current is None or current.batch_id != batch_id:
-                raise ValueError("batch_not_found")
+        def mutation(current: TranscriptionBatch) -> TranscriptionBatch:
+            if current.is_collecting_expired:
+                return current
             if current.status == TranscriptionBatchStatus.COLLECTING and current.items:
                 current.status = TranscriptionBatchStatus.QUEUED
-                current.queued_at = datetime.now(timezone.utc)
-                current.updated_at = current.queued_at
+                now = datetime.now(timezone.utc)
+                if current.queued_at is None:
+                    current.queued_at = now
+                    _record_progress(current, now)
+                else:
+                    current.updated_at = now
             return current
 
-        return await self._mutate(user_id, mutation)
+        return await self._change(user_id, batch_id, mutation)
 
     async def restore_collecting(self, user_id: int, batch_id: str) -> TranscriptionBatch:
-        def mutation(current: TranscriptionBatch | None) -> TranscriptionBatch:
-            if current is None or current.batch_id != batch_id:
-                raise ValueError("batch_not_found")
+        def mutation(current: TranscriptionBatch) -> TranscriptionBatch:
             if current.status == TranscriptionBatchStatus.QUEUED:
                 current.status = TranscriptionBatchStatus.COLLECTING
-                current.queued_at = None
                 current.updated_at = datetime.now(timezone.utc)
             return current
 
-        return await self._mutate(user_id, mutation)
+        return await self._change(user_id, batch_id, mutation)
 
     async def claim(self, user_id: int, batch_id: str) -> TranscriptionBatch | None:
-        current = await self.get(user_id)
-        if current is None or current.batch_id != batch_id:
-            return None
-
-        def mutation(batch: TranscriptionBatch | None) -> TranscriptionBatch:
-            if batch is None or batch.batch_id != batch_id:
-                raise ValueError("batch_not_found")
+        def mutation(batch: TranscriptionBatch) -> TranscriptionBatch:
             if batch.status == TranscriptionBatchStatus.QUEUED:
                 batch.status = TranscriptionBatchStatus.PROCESSING
-                batch.updated_at = datetime.now(timezone.utc)
+                _record_progress(batch, datetime.now(timezone.utc))
             return batch
 
-        return await self._mutate(user_id, mutation)
+        try:
+            return await self._change(user_id, batch_id, mutation)
+        except TranscriptionBatchUnavailable as exc:
+            if exc.result == "stale":
+                return None
+            raise
 
     async def checkpoint_item(
         self,
@@ -215,9 +296,9 @@ class TranscriptionBatchRepository:
         transcript: str | None = None,
         error_code: str | None = None,
     ) -> TranscriptionBatch:
-        def mutation(current: TranscriptionBatch | None) -> TranscriptionBatch:
-            if current is None or current.batch_id != batch_id:
-                raise ValueError("batch_not_found")
+        def mutation(current: TranscriptionBatch) -> TranscriptionBatch:
+            if current.status != TranscriptionBatchStatus.PROCESSING:
+                return current
             for item in current.items:
                 if item.index == index and item.status == TranscriptionItemStatus.PENDING:
                     item.status = (
@@ -227,16 +308,20 @@ class TranscriptionBatchRepository:
                     )
                     item.transcript = transcript
                     item.error_code = error_code
+                    now = datetime.now(timezone.utc)
+                    if transcript is not None:
+                        _record_progress(current, now)
+                    else:
+                        current.updated_at = now
                     break
-            current.updated_at = datetime.now(timezone.utc)
             return current
 
-        return await self._mutate(user_id, mutation)
+        return await self._change(user_id, batch_id, mutation)
 
     async def complete(self, user_id: int, batch_id: str) -> TranscriptionBatch:
-        def mutation(current: TranscriptionBatch | None) -> TranscriptionBatch:
-            if current is None or current.batch_id != batch_id:
-                raise ValueError("batch_not_found")
+        def mutation(current: TranscriptionBatch) -> TranscriptionBatch:
+            if current.status != TranscriptionBatchStatus.PROCESSING:
+                return current
             failed = sum(item.status == TranscriptionItemStatus.FAILED for item in current.items)
             completed = sum(item.status == TranscriptionItemStatus.COMPLETED for item in current.items)
             if completed == 0:
@@ -249,21 +334,17 @@ class TranscriptionBatchRepository:
             current.updated_at = current.completed_at
             return current
 
-        return await self._mutate(user_id, mutation)
+        return await self._change(user_id, batch_id, mutation)
 
     async def mark_delivered_and_purge(
         self, user_id: int, batch_id: str
     ) -> TranscriptionBatch:
-        def mutation(current: TranscriptionBatch | None) -> TranscriptionBatch:
-            if current is None or current.batch_id != batch_id:
-                raise ValueError("batch_not_found")
+        def mutation(current: TranscriptionBatch) -> TranscriptionBatch:
+            if current.delivered_at is not None:
+                return current
             current.delivered_at = datetime.now(timezone.utc)
             current.updated_at = current.delivered_at
-            for item in current.items:
-                item.file_id = ""
-                item.file_unique_id = ""
-                item.transcript = None
-                item.mime_type = None
+            _purge_content(current)
             return current
 
-        return await self._mutate(user_id, mutation)
+        return await self._change(user_id, batch_id, mutation)

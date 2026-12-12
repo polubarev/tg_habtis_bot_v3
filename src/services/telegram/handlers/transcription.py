@@ -14,6 +14,7 @@ from src.models.transcription_batch import (
     TranscriptionBatchStatus,
     TranscriptionMediaType,
 )
+from src.services.storage.firestore.transcription_batch_repo import TranscriptionBatchUnavailable
 from src.services.telegram.keyboards import (
     build_main_menu_keyboard,
     build_transcription_keyboard,
@@ -127,6 +128,25 @@ async def transcription_command(update: Update, context: ContextTypes.DEFAULT_TY
     log_event("transcription.batch_started", user_id=update.effective_user.id)
 
 
+async def _end_unavailable_collection(
+    update: Update, session_repo, batch_id: str, lang: str,
+) -> None:
+    if not update.effective_user or not update.message:
+        return
+    session = await session_repo.get(update.effective_user.id)
+    if (
+        session is not None
+        and session.state == ConversationState.TRANSCRIPTION_COLLECTING
+        and session.temp_data.get("transcription_batch_id") == batch_id
+    ):
+        session.reset()
+        await session_repo.save(session)
+    msgs = MESSAGES_RU if lang == "ru" else MESSAGES_EN
+    await update.message.reply_text(
+        msgs["transcription_cancelled"], reply_markup=build_main_menu_keyboard(lang)
+    )
+
+
 async def _submit_batch(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -143,21 +163,25 @@ async def _submit_batch(
     if repo is None or scheduler is None or session_repo is None:
         await update.message.reply_text(msgs["transcription_enqueue_error"])
         return False
-    batch = await repo.get(update.effective_user.id)
-    if batch is None or batch.batch_id != batch_id or not batch.items:
+    try:
+        batch = await repo.check_active(update.effective_user.id, batch_id)
+        if batch.status == TranscriptionBatchStatus.COLLECTING:
+            batch = await repo.queue(update.effective_user.id, batch_id)
+    except TranscriptionBatchUnavailable:
+        await _end_unavailable_collection(update, session_repo, batch_id, lang)
+        return False
+    if batch.is_collecting_expired:
+        await _end_unavailable_collection(update, session_repo, batch_id, lang)
+        return False
+    if not batch.items:
         await update.message.reply_text(
             msgs["transcription_empty"], reply_markup=build_transcription_keyboard(lang)
         )
         return False
-    if batch.status not in {
-        TranscriptionBatchStatus.COLLECTING,
-        TranscriptionBatchStatus.QUEUED,
-    }:
+    if batch.status != TranscriptionBatchStatus.QUEUED:
         await update.message.reply_text(msgs["transcription_processing"])
         return False
 
-    if batch.status == TranscriptionBatchStatus.COLLECTING:
-        batch = await repo.queue(update.effective_user.id, batch_id)
     try:
         await scheduler.enqueue(update.effective_user.id, batch_id)
     except TranscriptionScheduleError:
@@ -206,7 +230,11 @@ async def handle_transcription_text(
         return False
 
     if text in {BUTTONS_RU["cancel"], BUTTONS_EN["cancel"]}:
-        await repo.cancel(update.effective_user.id, batch_id)
+        try:
+            await repo.cancel(update.effective_user.id, batch_id)
+        except TranscriptionBatchUnavailable:
+            await _end_unavailable_collection(update, session_repo, batch_id, lang)
+            return True
         session.reset()
         await session_repo.save(session)
         await update.message.reply_text(
@@ -214,9 +242,14 @@ async def handle_transcription_text(
         )
         return True
     if text in {BUTTONS_RU["transcription_clear"], BUTTONS_EN["transcription_clear"]}:
-        await repo.clear(
-            update.effective_user.id, batch_id, get_settings_from_context(context).session_ttl_minutes
-        )
+        try:
+            await repo.clear(
+                update.effective_user.id, batch_id,
+                get_settings_from_context(context).session_ttl_minutes,
+            )
+        except TranscriptionBatchUnavailable:
+            await _end_unavailable_collection(update, session_repo, batch_id, lang)
+            return True
         await update.message.reply_text(
             msgs["transcription_cleared"], reply_markup=build_transcription_keyboard(lang)
         )
@@ -272,14 +305,20 @@ async def handle_transcription_media(
         file_size=media.file_size,
         duration_seconds=media.duration_seconds,
     )
-    result = await repo.append_item(
-        update.effective_user.id,
-        batch_id,
-        item,
-        max_items=settings.transcription_max_items,
-        max_duration_seconds=settings.transcription_max_duration_seconds,
-        ttl_minutes=settings.session_ttl_minutes,
-    )
+    try:
+        result = await repo.append_item(
+            update.effective_user.id,
+            batch_id,
+            item,
+            max_items=settings.transcription_max_items,
+            max_duration_seconds=settings.transcription_max_duration_seconds,
+            ttl_minutes=settings.session_ttl_minutes,
+        )
+        if result.code == "expired":
+            await repo.cancel(update.effective_user.id, batch_id)
+    except TranscriptionBatchUnavailable:
+        await _end_unavailable_collection(update, session_repo, batch_id, lang)
+        return True
     error_keys = {
         "duplicate": "transcription_duplicate",
         "duration_limit": "transcription_duration_limit",
@@ -289,12 +328,7 @@ async def handle_transcription_media(
     }
     if result.code != "accepted":
         if result.code == "expired":
-            await repo.cancel(update.effective_user.id, batch_id)
-            session.reset()
-            await session_repo.save(session)
-            await update.message.reply_text(
-                msgs["transcription_cancelled"], reply_markup=build_main_menu_keyboard(lang)
-            )
+            await _end_unavailable_collection(update, session_repo, batch_id, lang)
         else:
             await update.message.reply_text(
                 msgs[error_keys.get(result.code, "transcription_enqueue_error")]
