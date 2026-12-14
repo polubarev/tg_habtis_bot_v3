@@ -46,6 +46,7 @@ from src.core.exceptions import ExternalResponseError, ExternalTimeoutError, Tra
 from src.core.logging import get_logger
 from src.services.telegram.handlers.language import language_command
 from src.services.telegram.handlers.transcription import (
+    extract_supported_media,
     handle_transcription_media,
     handle_transcription_text,
     transcription_command,
@@ -281,18 +282,26 @@ async def route_text(
         )
 
 
-async def route_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Transcribe a voice note and route it to an active voice-input step, if any."""
-
-    if not update.message or not update.message.voice or not update.effective_user:
+async def route_voice(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, *, video: bool = False
+) -> None:
+    """Transcribe media; only voice notes can enter an active voice-input step."""
+    if not update.message or not update.effective_user:
         return
+    media = extract_supported_media(update.message) if video else None
+    if video:
+        voice = getattr(update.message, "video", None) or getattr(update.message, "video_note", None)
+    else:
+        voice = getattr(update.message, "voice", None)
+    if not voice or (video and media is None):
+        return
+    media_kind = "video" if video else "voice"
     user_id = update.effective_user.id
     session_repo = get_session_repo(context)
     session = await session_repo.get(user_id) if session_repo else None
     state = session.state if session else ConversationState.IDLE
     last_activity = session.last_activity if session else None
-    entry_handler = _entry_input_handler(state)
-    voice = update.message.voice
+    entry_handler = _entry_input_handler(state) if not video else None
     duration = voice.duration
     duration_seconds = (
         int(duration.total_seconds())
@@ -300,14 +309,14 @@ async def route_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         else duration
     )
     log_event(
-        "voice.received",
+        f"{media_kind}.received",
         user_id=update.effective_user.id if update.effective_user else None,
         duration_s=duration_seconds,
         file_size=voice.file_size,
     )
     await record_usage_event(
         context,
-        "voice.received",
+        f"{media_kind}.received",
         user_id=update.effective_user.id if update.effective_user else None,
         metadata={
             "duration_s": duration_seconds,
@@ -320,13 +329,13 @@ async def route_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     settings = get_settings_from_context(context)
     whisper_client: WhisperClient | None = get_whisper_client(context)
     if whisper_client is None:
-        await update.message.reply_text(msgs["voice_disabled"])
+        await update.message.reply_text(msgs[f"{media_kind}_disabled"])
         return
 
     progress_message = await update.message.reply_text(msgs["processing"])
     if voice.file_size and voice.file_size > int(FileSizeLimit.FILESIZE_DOWNLOAD):
         await safe_delete_message(progress_message)
-        await update.message.reply_text(msgs["voice_too_large"])
+        await update.message.reply_text(msgs[f"{media_kind}_too_large"])
         return
 
     async def download_voice() -> bytearray:
@@ -352,7 +361,7 @@ async def route_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             timeout=settings.telegram_download_timeout_seconds,
         )
         log_event(
-            "voice.download",
+            f"{media_kind}.download",
             user_id=update.effective_user.id,
             latency_ms=int((time.monotonic() - download_started) * 1000),
             audio_bytes=len(data),
@@ -365,7 +374,7 @@ async def route_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             file_size=voice.file_size,
         )
         log_event(
-            "voice.download",
+            f"{media_kind}.download",
             user_id=update.effective_user.id,
             latency_ms=int((time.monotonic() - download_started) * 1000),
             audio_bytes=voice.file_size,
@@ -382,7 +391,7 @@ async def route_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             error=type(exc).__name__,
         )
         log_event(
-            "voice.download",
+            f"{media_kind}.download",
             user_id=update.effective_user.id,
             latency_ms=int((time.monotonic() - download_started) * 1000),
             audio_bytes=voice.file_size,
@@ -390,7 +399,7 @@ async def route_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             error=type(exc).__name__,
         )
         await safe_delete_message(progress_message)
-        await update.message.reply_text(msgs["voice_download_error"])
+        await update.message.reply_text(msgs[f"{media_kind}_download_error"])
         return
     except Exception as exc:
         logger.exception(
@@ -399,7 +408,7 @@ async def route_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             error=type(exc).__name__,
         )
         log_event(
-            "voice.download",
+            f"{media_kind}.download",
             user_id=update.effective_user.id,
             latency_ms=int((time.monotonic() - download_started) * 1000),
             audio_bytes=voice.file_size,
@@ -407,12 +416,12 @@ async def route_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             error=type(exc).__name__,
         )
         await safe_delete_message(progress_message)
-        await update.message.reply_text(msgs["voice_download_error"])
+        await update.message.reply_text(msgs[f"{media_kind}_download_error"])
         return
 
     try:
         result = await asyncio.wait_for(
-            whisper_client.transcribe(bytes(data), format="ogg"),
+            whisper_client.transcribe(bytes(data), format=media.file_format if media else "ogg"),
             timeout=settings.transcription_timeout_seconds,
         )
     except asyncio.TimeoutError:
@@ -425,11 +434,11 @@ async def route_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     except (ExternalResponseError, TranscriptionError):
         await safe_delete_message(progress_message)
-        await update.message.reply_text(msgs["voice_transcription_error"])
+        await update.message.reply_text(msgs[f"{media_kind}_transcription_error"])
         return
     if not result.text:
         await safe_delete_message(progress_message)
-        await update.message.reply_text(msgs["voice_transcription_error"])
+        await update.message.reply_text(msgs[f"{media_kind}_transcription_error"])
         return
     await safe_delete_message(progress_message)
 
@@ -438,7 +447,7 @@ async def route_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         current = await session_repo.get(user_id) if session_repo else None
         return current is not None and current.state == state and current.last_activity == last_activity
 
-    if state == ConversationState.ENTRY_COLLECTING and await step_is_current():
+    if not video and state == ConversationState.ENTRY_COLLECTING and await step_is_current():
         if await handle_entry_collection_text(
             update, context, result.text, input_type=InputType.VOICE
         ):
@@ -447,7 +456,7 @@ async def route_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     try:
         await reply_text_chunked(
             update.message,
-            msgs["voice_transcribed"].format(text=result.text),
+            msgs[f"{media_kind}_transcribed"].format(text=result.text),
             reply_to_message_id=update.message.message_id,
             allow_sending_without_reply=True,
         )
@@ -467,8 +476,12 @@ async def route_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 
 async def route_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Collect media for an explicit batch or transcribe a voice note directly."""
+    """Collect an explicit batch or transcribe voice and video directly."""
     if await handle_transcription_media(update, context):
         return
-    if update.message and update.message.voice:
+    if update.message and getattr(update.message, "voice", None):
         await route_voice(update, context)
+    elif update.message and (
+        getattr(update.message, "video", None) or getattr(update.message, "video_note", None)
+    ):
+        await route_voice(update, context, video=True)

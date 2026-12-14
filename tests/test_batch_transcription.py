@@ -620,3 +620,25 @@ async def test_expired_submit_exits_collection_without_resetting_next_session(ba
     assert deps.sessions.value.state == ConversationState.TRANSCRIPTION_COLLECTING
     assert deps.sessions.value.temp_data["transcription_batch_id"] == replacement
     assert not deps.scheduler.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("media_type", ["video", "video_note"])
+async def test_video_in_explicit_batch_is_collected(media_type):
+    deps = _Deps()
+    context = _context(deps)
+    await transcription_command(_update(_Message()), context)
+    media = SimpleNamespace(
+        file_id="video-file", file_unique_id="video-unique", file_size=100,
+        duration=10, mime_type="video/mp4",
+    )
+    message = _Message(message_id=22)
+    setattr(message, media_type, media)
+
+    await route_media(_update(message), context)
+
+    batch = await deps.batches.get(42)
+    assert batch is not None
+    assert len(batch.items) == 1
+    assert batch.items[0].media_type.value == media_type
+    assert deps.scheduler.calls == []

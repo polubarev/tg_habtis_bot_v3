@@ -232,7 +232,7 @@ Settings and review actions:
 - option to choose habit for deletion using buttons
 # Voice transcription
 
-Send voice notes directly when the bot is idle to get a transcript in reply to each note.
+Send or forward voice notes, videos, or round video messages directly to get a transcript in reply to each message. Videos do not enter an active diary or other input workflow. The Telegram download limit is 20 MB per file.
 
 Open `🧰 Инструменты / 🧰 Tools` → `🎙 Расшифровка / 🎙 Transcription`, or use
 `/transcription`. It collects up to ten

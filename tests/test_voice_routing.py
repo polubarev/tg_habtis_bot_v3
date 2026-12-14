@@ -296,3 +296,54 @@ async def test_transcript_display_failure_does_not_block_routing(monkeypatch):
     await router_module.route_voice(update, context)
 
     habits.assert_awaited_once_with(update, context, transcript, input_type=InputType.VOICE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("media_type", ["video", "video_note"])
+@pytest.mark.parametrize("forwarded", [False, True])
+async def test_video_transcribed_directly_without_changing_active_entry(
+    monkeypatch, media_type, forwarded
+):
+    session = SessionData(user_id=123, state=ConversationState.ENTRY_COLLECTING)
+    update, context, transcriber, bot = build_voice_case(session=session)
+    update.message.voice.file_unique_id = "video-unique-id"
+    update.message.voice.file_name = "movie.mp4" if media_type == "video" else None
+    setattr(update.message, media_type, update.message.voice)
+    update.message.voice = None
+    if forwarded:
+        update.message.forward_origin = SimpleNamespace()
+    append = AsyncMock()
+    monkeypatch.setattr(router_module, "handle_entry_collection_text", append)
+
+    await router_module.route_media(update, context)
+
+    bot.get_file.assert_awaited_once()
+    transcriber.transcribe.assert_awaited_once_with(b"audio", format="mp4")
+    assert update.message.replies[-1][0] == MESSAGES_EN["video_transcribed"].format(text="hello")
+    assert update.message.replies[-1][1]["reply_to_message_id"] == update.message.message_id
+    append.assert_not_awaited()
+    router_module.get_session_repo(context).save.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["oversize", "download", "transcription"])
+async def test_direct_video_failures_are_reported(failure):
+    update, context, transcriber, bot = build_voice_case(
+        file_size=int(FileSizeLimit.FILESIZE_DOWNLOAD) + 1 if failure == "oversize" else 1024,
+        download_error=NetworkError("download failed") if failure == "download" else None,
+    )
+    update.message.voice.file_unique_id = "video-id"
+    update.message.video_note = update.message.voice
+    update.message.voice = None
+    if failure == "transcription":
+        from src.core.exceptions import TranscriptionError
+        transcriber.transcribe.side_effect = TranscriptionError("failed")
+
+    await router_module.route_media(update, context)
+
+    key = {"oversize": "video_too_large", "download": "video_download_error",
+           "transcription": "video_transcription_error"}[failure]
+    assert update.message.replies[-1][0] == MESSAGES_EN[key]
+    if failure == "oversize":
+        bot.get_file.assert_not_awaited()
+    update.message.replies[0][2].delete.assert_awaited_once()
